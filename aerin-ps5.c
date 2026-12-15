@@ -133,6 +133,7 @@ static DWORD WINAPI read_commands(LPVOID session) {
 	char line[256];
 	ChiakiControllerState pad;
 	chiaki_controller_state_set_idle(&pad);
+	int8_t finger = -1; // a real touchpad press always has a finger on the pad, and the PS5 ignores the press without one
 	while (fgets(line, sizeof(line), stdin)) {
 		if (!strncmp(line, "stop", 4)) break;
 		unsigned buttons, l2, r2;
@@ -143,7 +144,21 @@ static DWORD WINAPI read_commands(LPVOID session) {
 			pad.r2_state = (uint8_t)(r2 > 255 ? 255 : r2);
 			#define STICK(v) (int16_t)((v) < -32768 ? -32768 : (v) > 32767 ? 32767 : (v))
 			pad.left_x = STICK(lx); pad.left_y = STICK(ly); pad.right_x = STICK(rx); pad.right_y = STICK(ry);
+			int clicked = !!(pad.buttons & CHIAKI_CONTROLLER_BUTTON_TOUCHPAD);
+			if (clicked && finger < 0) { // finger down first, then the click, like a real controller
+				pad.buttons &= ~CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
+				finger = chiaki_controller_state_start_touch(&pad, 960, 540); // the middle of the DualSense's 1920 x 1080 pad
+				chiaki_session_set_controller_state((ChiakiSession *)session, &pad);
+				Sleep(10);
+				pad.buttons |= CHIAKI_CONTROLLER_BUTTON_TOUCHPAD;
+			}
 			chiaki_session_set_controller_state((ChiakiSession *)session, &pad);
+			if (!clicked && finger >= 0) { // the click is let go, then the finger lifts
+				Sleep(10);
+				chiaki_controller_state_stop_touch(&pad, (uint8_t)finger);
+				finger = -1;
+				chiaki_session_set_controller_state((ChiakiSession *)session, &pad);
+			}
 			continue;
 		}
 		if (!strncmp(line, "idr", 3)) chiaki_session_request_idr((ChiakiSession *)session);
