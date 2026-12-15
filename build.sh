@@ -28,5 +28,6 @@ gcc -O2 -Wall aerin-ps5.c -I$C/lib/include -I$C/build/lib/include -o build/aerin
   -lws2_32 -liphlpapi -lbcrypt -lcrypt32 -lwldap32 -lsecur32 -lz
 # The libraries it uses from MSYS2 go next to it, so it runs without MSYS2.
 for dll in $(ldd build/aerin-ps5.exe | grep -io '/mingw64/bin/[^ ]*\.dll'); do cp -u "$dll" build/; done
-cp chiaki-ng/COPYING build/chiaki-ng-LICENSE.txt
+cp chiaki-ng/COPYING build/LICENSE.txt
+printf 'aerin-ps5 is licensed under the GNU Affero General Public License v3 (LICENSE.txt).\r\nIts complete source: https://github.com/Fallen443/aerin-ps5\r\n' > build/SOURCE.txt
 echo "built ps5/build/aerin-ps5.exe"
