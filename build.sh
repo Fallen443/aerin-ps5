@@ -22,6 +22,13 @@ C=chiaki-ng
 if [ ! -f $C/build/lib/libchiaki.a ]; then
   cmake -S $C -B $C/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHIAKI_ENABLE_GUI=OFF -DCHIAKI_ENABLE_CLI=OFF -DCHIAKI_ENABLE_TESTS=OFF \
     -DCHIAKI_ENABLE_FFMPEG_DECODER=OFF -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF -DCHIAKI_ENABLE_SETSU=OFF -DCHIAKI_ENABLE_STEAM_SHORTCUT=OFF -DCHIAKI_ENABLE_RUDP=ON >> "$LOG" 2>&1
+  # chiaki-ng patches its copy of curl with "git apply", which quietly does nothing when run inside another git checkout (as
+  # here, and on GitHub). Patch it from outside any checkout if that happened.
+  P=$PWD/$C/build/third-party/curl-patched-source
+  if [ -d "$P" ] && ! grep -q CURLSSLOPT_SCHANNEL_AIA "$P/include/curl/curl.h"; then
+    (cd "${TMPDIR:-/tmp}" && git apply --unsafe-paths --directory="$P" "$OLDPWD/$C/cmake/curl-schannel-aia.patch") >> "$LOG" 2>&1
+    grep -q CURLSSLOPT_SCHANNEL_AIA "$P/include/curl/curl.h"
+  fi
   cmake --build $C/build >> "$LOG" 2>&1
 fi
 
