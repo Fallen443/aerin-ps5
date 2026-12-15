@@ -152,6 +152,45 @@ static DWORD WINAPI read_commands(LPVOID session) {
 	return 0;
 }
 static DWORD WINAPI give_up(LPVOID unused) { (void)unused; Sleep(3000); fflush(stdout); ExitProcess(0); return 0; }
+// ---- waking it ----
+// How the PS5 answers right now: 0 no answer, 1 in rest mode, 2 awake.
+static volatile int heard = 0;
+static void heard_state(ChiakiDiscoveryHost *host, void *user) { (void)user; if (!heard) heard = host->state == CHIAKI_DISCOVERY_HOST_STATE_READY ? 2 : 1; }
+static int state_of(const char *ip, ChiakiLog *log) {
+	ChiakiDiscovery discovery;
+	if (chiaki_discovery_init(&discovery, log, AF_INET) != CHIAKI_ERR_SUCCESS) return 0;
+	heard = 0;
+	ChiakiDiscoveryThread thread;
+	chiaki_discovery_thread_start_oneshot(&thread, &discovery, heard_state, NULL);
+	struct sockaddr_in to = { 0 };
+	to.sin_family = AF_INET;
+	to.sin_port = htons(CHIAKI_DISCOVERY_PORT_PS5);
+	to.sin_addr.s_addr = inet_addr(ip);
+	ChiakiDiscoveryPacket packet = { 0 };
+	packet.cmd = CHIAKI_DISCOVERY_CMD_SRCH;
+	packet.protocol_version = CHIAKI_DISCOVERY_PROTOCOL_VERSION_PS5;
+	for (int i = 0; i < 4 && !heard; i++) { chiaki_discovery_send(&discovery, &packet, (struct sockaddr *)&to, sizeof(to)); Sleep(250); }
+	chiaki_discovery_thread_stop(&thread);
+	chiaki_discovery_fini(&discovery);
+	return heard;
+}
+// A PS5 in rest mode is woken the way Remote Play apps do it (its "Enable Turning On PS5 from Network" must be on), with
+// the pairing's key as the credential. Returns 1 once it's awake.
+static int wake(const char *ip, const uint8_t *regist_key, ChiakiLog *log) {
+	int now = state_of(ip, log);
+	if (now == 2) return 1;
+	char key[CHIAKI_SESSION_AUTH_SIZE + 1] = { 0 };
+	memcpy(key, regist_key, CHIAKI_SESSION_AUTH_SIZE);
+	uint64_t credential = strtoull(key, NULL, 16);
+	say(now == 1 ? "{\"waking\":true}" : "{\"waking\":true,\"silent\":true}");
+	for (int tries = 0; tries < 45; tries++) { // about a minute: a PS5 takes 15-30 seconds to wake
+		if (tries % 5 == 0) chiaki_discovery_wakeup(log, NULL, ip, credential, true);
+		Sleep(1000);
+		if (state_of(ip, log) == 2) { Sleep(2000); return 1; } // awake; Remote Play is ready a moment later
+	}
+	return 0;
+}
+
 static int stream(const char *ip, const char *regist_key, const char *rp_key, int lines, ChiakiLog *log) {
 	_setmode(_fileno(stdout), _O_BINARY);
 	InitializeCriticalSection(&out_lock);
@@ -161,6 +200,7 @@ static int stream(const char *ip, const char *regist_key, const char *rp_key, in
 	info.ps5 = true;
 	info.host = ip;
 	if (!unhex(regist_key, (uint8_t *)info.regist_key, sizeof(info.regist_key)) || !unhex(rp_key, info.morning, sizeof(info.morning))) { say("{\"quit\":\"bad keys\",\"error\":true}"); return 1; }
+	if (!wake(ip, (const uint8_t *)info.regist_key, log)) { say("{\"quit\":\"The PS5 didn't wake up\",\"error\":true}"); return 1; }
 	chiaki_connect_video_profile_preset(&info.video_profile, lines == 720 ? CHIAKI_VIDEO_RESOLUTION_PRESET_720p : CHIAKI_VIDEO_RESOLUTION_PRESET_1080p, CHIAKI_VIDEO_FPS_PRESET_60);
 	info.video_profile.codec = CHIAKI_CODEC_H264; // every browser plays it
 	info.video_profile_auto_downgrade = true;
