@@ -6,9 +6,13 @@
 set -e
 export PATH=/mingw64/bin:$PATH
 cd "$(dirname "$0")"
+# What the tools say goes to build.log; if something fails, its end is shown.
+LOG="$PWD/build.log"
+: > "$LOG"
+trap 'echo "The build failed. The end of build.log:"; tail -n 80 "$LOG"' ERR
 CHIAKI_COMMIT=43728af
 PACKAGES="git mingw-w64-x86_64-gcc mingw-w64-x86_64-cmake mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf mingw-w64-x86_64-openssl mingw-w64-x86_64-opus mingw-w64-x86_64-json-c mingw-w64-x86_64-protobuf mingw-w64-x86_64-python mingw-w64-x86_64-python-protobuf mingw-w64-x86_64-miniupnpc mingw-w64-x86_64-curl mingw-w64-x86_64-speexdsp mingw-w64-x86_64-fftw mingw-w64-x86_64-libevent mingw-w64-x86_64-fast_float"
-pacman -S --needed --noconfirm $PACKAGES > /dev/null
+pacman -S --needed --noconfirm $PACKAGES >> "$LOG" 2>&1
 
 if [ ! -d chiaki-ng ]; then
   git clone -q --recurse-submodules https://github.com/streetpea/chiaki-ng.git chiaki-ng
@@ -17,15 +21,15 @@ fi
 C=chiaki-ng
 if [ ! -f $C/build/lib/libchiaki.a ]; then
   cmake -S $C -B $C/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCHIAKI_ENABLE_GUI=OFF -DCHIAKI_ENABLE_CLI=OFF -DCHIAKI_ENABLE_TESTS=OFF \
-    -DCHIAKI_ENABLE_FFMPEG_DECODER=OFF -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF -DCHIAKI_ENABLE_SETSU=OFF -DCHIAKI_ENABLE_STEAM_SHORTCUT=OFF -DCHIAKI_ENABLE_RUDP=ON > /dev/null
-  cmake --build $C/build > /dev/null
+    -DCHIAKI_ENABLE_FFMPEG_DECODER=OFF -DCHIAKI_ENABLE_STEAMDECK_NATIVE=OFF -DCHIAKI_ENABLE_SETSU=OFF -DCHIAKI_ENABLE_STEAM_SHORTCUT=OFF -DCHIAKI_ENABLE_RUDP=ON >> "$LOG" 2>&1
+  cmake --build $C/build >> "$LOG" 2>&1
 fi
 
 mkdir -p build
 gcc -O2 -Wall aerin-ps5.c -I$C/lib/include -I$C/build/lib/include -o build/aerin-ps5.exe \
   $C/build/lib/libchiaki.a $C/build/third-party/nanopb/libprotobuf-nanopb.a $C/build/third-party/libjerasure.a $C/build/third-party/libgf_complete.a $C/build/third-party/curl/lib/libcurl.a \
   -lopus -ljson-c -lminiupnpc -levent -lpsl -lidn2 -lnghttp2 -lnghttp3 -lngtcp2 -lngtcp2_crypto_ossl -lssh2 -lzstd -lbrotlidec -lssl -lcrypto \
-  -lws2_32 -liphlpapi -lbcrypt -lcrypt32 -lwldap32 -lsecur32 -lz
+  -lws2_32 -liphlpapi -lbcrypt -lcrypt32 -lwldap32 -lsecur32 -lz >> "$LOG" 2>&1
 # The libraries it uses from MSYS2 go next to it, so it runs without MSYS2.
 for dll in $(ldd build/aerin-ps5.exe | grep -io '/mingw64/bin/[^ ]*\.dll'); do cp -u "$dll" build/; done
 cp chiaki-ng/COPYING build/LICENSE.txt
