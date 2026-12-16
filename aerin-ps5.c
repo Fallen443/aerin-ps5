@@ -11,7 +11,8 @@
 //      Both take a PlayStation sign-in (an OAuth access token) in the environment variable AERIN_PSN_TOKEN, never on the command line.
 //      Over the internet the PS5 needs no pairing code: it lets in its own account, and pairs itself as it connects.
 //      stdin lines: "pad <buttons> <L2> <R2> <left x> <left y> <right x> <right y>" (chiaki-ng's buttons; triggers 0-255; sticks
-//      -32768 to 32767, down and right positive), "idr" (a whole picture, please), "stop"
+//      -32768 to 32767, down and right positive), "idr" (a whole picture, please), "pin <digits>" (the PS5 user's login passcode,
+//      after {"pinNeeded":true}), "stop"
 // find and pair answer with one line of JSON. stream writes packets: one letter, the length (4 bytes, little-endian), then the data:
 //   J  JSON about the session: {"connected":true}, {"audio":{channels, rate, frameSize}}, {"quit":"why", "error":bool}
 //   V  one picture, H.264 with start codes, exactly as the PS5 sent it
@@ -126,7 +127,8 @@ static void on_event(ChiakiEvent *e, void *user) {
 			say(json);
 			SetEvent(ended);
 			break;
-		case CHIAKI_EVENT_LOGIN_PIN_REQUEST: say("{\"pinNeeded\":true}"); break;
+		// The PS5's user has a login passcode: Aerin sends it back with "pin <digits>". wrong: the one before was wrong.
+		case CHIAKI_EVENT_LOGIN_PIN_REQUEST: say(e->login_pin_request.pin_incorrect ? "{\"pinNeeded\":true,\"wrong\":true}" : "{\"pinNeeded\":true}"); break;
 		default: break;
 	}
 }
@@ -168,6 +170,12 @@ static DWORD WINAPI read_commands(LPVOID session) {
 			continue;
 		}
 		if (!strncmp(line, "idr", 3)) chiaki_session_request_idr((ChiakiSession *)session);
+		if (!strncmp(line, "pin ", 4)) { // the login passcode: digits only
+			char pin[16] = { 0 };
+			size_t n = 0;
+			for (const char *c = line + 4; *c && n < sizeof(pin) - 1; c++) if (*c >= '0' && *c <= '9') pin[n++] = *c;
+			if (n) chiaki_session_set_login_pin((ChiakiSession *)session, (const uint8_t *)pin, n);
+		}
 	}
 	SetEvent(ended); // stdin closed: Aerin is done with it
 	return 0;
@@ -207,7 +215,7 @@ static int wake(const char *ip, const uint8_t *regist_key, ChiakiLog *log) {
 	for (int tries = 0; tries < 45; tries++) { // about a minute: a PS5 takes 15-30 seconds to wake
 		if (tries % 5 == 0) chiaki_discovery_wakeup(log, NULL, ip, credential, true);
 		Sleep(1000);
-		if (state_of(ip, log) == 2) { Sleep(2000); return 1; } // awake; Remote Play is ready a moment later
+		if (state_of(ip, log) == 2) { Sleep(8000); return 1; } // awake; Remote Play is ready several seconds later (2 was too few)
 	}
 	return 0;
 }
