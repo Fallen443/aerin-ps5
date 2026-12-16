@@ -5,6 +5,11 @@
 //   aerin-ps5 pair <ip> <account id base64> <code>   pairs this PC with the PS5, using the 8-digit code from its Remote Play settings
 //   aerin-ps5 stream <ip> <regist key hex> <rp key hex> [720|1080]
 //                                                    plays the PS5: writes what it sends to stdout, until stdin closes or says "stop"
+//   aerin-ps5 psn-list                               the PS5s on a PlayStation account, for playing them over the internet
+//   aerin-ps5 psn-stream <console id hex> <account id base64> [720|1080]
+//                                                    plays a PS5 anywhere, through PlayStation's servers, like stream
+//      Both take a PlayStation sign-in (an OAuth access token) in the environment variable AERIN_PSN_TOKEN, never on the command line.
+//      Over the internet the PS5 needs no pairing code: it lets in its own account, and pairs itself as it connects.
 //      stdin lines: "pad <buttons> <L2> <R2> <left x> <left y> <right x> <right y>" (chiaki-ng's buttons; triggers 0-255; sticks
 //      -32768 to 32767, down and right positive), "idr" (a whole picture, please), "stop"
 // find and pair answer with one line of JSON. stream writes packets: one letter, the length (4 bytes, little-endian), then the data:
@@ -16,6 +21,7 @@
 #include <chiaki/base64.h>
 #include <chiaki/log.h>
 #include <chiaki/session.h>
+#include <chiaki/remote/holepunch.h>
 #include <fcntl.h>
 #include <io.h>
 #include <stdio.h>
@@ -206,6 +212,7 @@ static int wake(const char *ip, const uint8_t *regist_key, ChiakiLog *log) {
 	return 0;
 }
 
+static int play(ChiakiConnectInfo *connect, int lines, ChiakiLog *log);
 static int stream(const char *ip, const char *regist_key, const char *rp_key, int lines, ChiakiLog *log) {
 	_setmode(_fileno(stdout), _O_BINARY);
 	InitializeCriticalSection(&out_lock);
@@ -216,6 +223,11 @@ static int stream(const char *ip, const char *regist_key, const char *rp_key, in
 	info.host = ip;
 	if (!unhex(regist_key, (uint8_t *)info.regist_key, sizeof(info.regist_key)) || !unhex(rp_key, info.morning, sizeof(info.morning))) { say("{\"quit\":\"bad keys\",\"error\":true}"); return 1; }
 	if (!wake(ip, (const uint8_t *)info.regist_key, log)) { say("{\"quit\":\"The PS5 didn't wake up\",\"error\":true}"); return 1; }
+	return play(&info, lines, log);
+}
+// What both ways of playing share, once the connection is set up.
+static int play(ChiakiConnectInfo *connect, int lines, ChiakiLog *log) {
+	ChiakiConnectInfo info = *connect;
 	chiaki_connect_video_profile_preset(&info.video_profile, lines == 720 ? CHIAKI_VIDEO_RESOLUTION_PRESET_720p : CHIAKI_VIDEO_RESOLUTION_PRESET_1080p, CHIAKI_VIDEO_FPS_PRESET_60);
 	info.video_profile.codec = CHIAKI_CODEC_H264; // every browser plays it
 	info.video_profile_auto_downgrade = true;
@@ -238,6 +250,73 @@ static int stream(const char *ip, const char *regist_key, const char *rp_key, in
 	return 0;
 }
 
+// ---- over the internet, through PlayStation's servers ----
+static void json_text(const char *s) {
+	putchar('"');
+	for (; *s; s++) { if (*s == '"' || *s == '\\') printf("\\%c", *s); else if ((unsigned char)*s < 0x20) printf("\\u%04x", *s); else putchar(*s); }
+	putchar('"');
+}
+static int psn_list(ChiakiLog *log) {
+	const char *token = getenv("AERIN_PSN_TOKEN");
+	if (!token || !*token) { puts("{\"error\":\"no sign-in\"}"); return 1; }
+	ChiakiHolepunchDeviceInfo *devices = NULL;
+	size_t n = 0;
+	ChiakiErrorCode err = chiaki_holepunch_list_devices(token, CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5, &devices, &n, log);
+	if (err != CHIAKI_ERR_SUCCESS) { printf("{\"error\":"); json_text(chiaki_error_string(err)); puts("}"); return 1; }
+	printf("{\"consoles\":[");
+	for (size_t i = 0; i < n; i++) {
+		char id[65];
+		hex(devices[i].device_uid, sizeof(devices[i].device_uid), id);
+		char name[33];
+		memcpy(name, devices[i].device_name, 32);
+		name[32] = 0;
+		printf("%s{\"id\":\"%s\",\"name\":", i ? "," : "", id);
+		json_text(name);
+		printf(",\"remotePlay\":%s}", devices[i].remoteplay_enabled ? "true" : "false");
+	}
+	puts("]}");
+	fflush(stdout);
+	if (devices) chiaki_holepunch_free_device_list(&devices);
+	return 0;
+}
+static int psn_stream(const char *console, const char *account, int lines, ChiakiLog *log) {
+	_setmode(_fileno(stdout), _O_BINARY);
+	InitializeCriticalSection(&out_lock);
+	ended = CreateEventA(NULL, TRUE, FALSE, NULL);
+	const char *token = getenv("AERIN_PSN_TOKEN");
+	if (!token || !*token) { say("{\"quit\":\"Sign in to PlayStation first\",\"error\":true}"); return 1; }
+	ChiakiConnectInfo info;
+	memset(&info, 0, sizeof(info));
+	info.ps5 = true;
+	info.host = "psn"; // not used: PlayStation's servers say where the PS5 is
+	uint8_t duid[32];
+	if (!unhex(console, duid, sizeof(duid))) { say("{\"quit\":\"bad console id\",\"error\":true}"); return 1; }
+	size_t account_size = sizeof(info.psn_account_id);
+	if (chiaki_base64_decode(account, strlen(account), info.psn_account_id, &account_size) != CHIAKI_ERR_SUCCESS || account_size != sizeof(info.psn_account_id)) {
+		say("{\"quit\":\"bad account id\",\"error\":true}");
+		return 1;
+	}
+	say("{\"reaching\":true}"); // finding the PS5 through PlayStation's servers, and waking it: up to half a minute
+	ChiakiHolepunchSession hp = chiaki_holepunch_session_init(token, log);
+	if (!hp) { say("{\"quit\":\"PlayStation's servers couldn't be reached\",\"error\":true}"); return 1; }
+	ChiakiErrorCode err;
+	const char *step = "";
+	if ((err = chiaki_holepunch_upnp_discover(hp)) != CHIAKI_ERR_SUCCESS) step = "looking for the router";
+	else if ((err = chiaki_holepunch_session_create(hp)) != CHIAKI_ERR_SUCCESS) step = "starting with PlayStation's servers";
+	else if ((err = holepunch_session_create_offer(hp)) != CHIAKI_ERR_SUCCESS) step = "starting with PlayStation's servers";
+	else if ((err = chiaki_holepunch_session_start(hp, duid, CHIAKI_HOLEPUNCH_CONSOLE_TYPE_PS5)) != CHIAKI_ERR_SUCCESS) step = "asking the PS5";
+	else if ((err = chiaki_holepunch_session_punch_hole(hp, CHIAKI_HOLEPUNCH_PORT_TYPE_CTRL)) != CHIAKI_ERR_SUCCESS) step = "connecting to the PS5";
+	if (err != CHIAKI_ERR_SUCCESS) {
+		char why[200];
+		snprintf(why, sizeof(why), "{\"quit\":\"Couldn't reach the PS5 (%s: %s)\",\"error\":true,\"psn\":true}", step, chiaki_error_string(err));
+		say(why);
+		chiaki_holepunch_session_fini(hp);
+		return 1;
+	}
+	info.holepunch_session = hp; // the session pairs itself through it, then plays; it finishes hp too
+	return play(&info, lines, log);
+}
+
 int main(int argc, char **argv) {
 	if (chiaki_lib_init() != CHIAKI_ERR_SUCCESS) { puts("{\"error\":\"engine\"}"); return 1; }
 	ChiakiLog log;
@@ -245,6 +324,8 @@ int main(int argc, char **argv) {
 	if (argc == 3 && !strcmp(argv[1], "find")) return find(argv[2], &log);
 	if (argc == 5 && !strcmp(argv[1], "pair")) return pair(argv[2], argv[3], argv[4], &log);
 	if ((argc == 5 || argc == 6) && !strcmp(argv[1], "stream")) return stream(argv[2], argv[3], argv[4], argc == 6 ? atoi(argv[5]) : 1080, &log);
-	fputs("aerin-ps5 find <ip> | pair <ip> <account id> <code> | stream <ip> <regist key> <rp key> [720|1080]\n", stderr);
+	if (argc == 2 && !strcmp(argv[1], "psn-list")) return psn_list(&log);
+	if ((argc == 4 || argc == 5) && !strcmp(argv[1], "psn-stream")) return psn_stream(argv[2], argv[3], argc == 5 ? atoi(argv[4]) : 1080, &log);
+	fputs("aerin-ps5 find <ip> | pair <ip> <account id> <code> | stream <ip> <regist key> <rp key> [720|1080] | psn-list | psn-stream <console id> <account id> [720|1080]\n", stderr);
 	return 2;
 }
